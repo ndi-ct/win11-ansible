@@ -1,0 +1,122 @@
+---
+# Aufruf: ansible-playbook -i inventory.yml win11-setup.yml [--tags ausmisten|software|einstellungen|updates] [--limit rechner]
+- name: Windows 11 ausmisten und einrichten
+  hosts: windows
+  gather_facts: true
+
+  vars:
+    appx_entfernen:
+      - Clipchamp.Clipchamp
+      - Microsoft.BingNews
+      - Microsoft.BingWeather
+      - Microsoft.Copilot
+      - Microsoft.MicrosoftSolitaireCollection
+      - Microsoft.WindowsFeedbackHub
+      - MicrosoftWindows.Client.WebExperience   # Widgets
+
+    richtlinien:
+      - { path: 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection', name: AllowTelemetry, data: 1 }
+      - { path: 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection', name: DoNotShowFeedbackNotifications, data: 1 }
+      - { path: 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy', name: LetAppsGetDiagnosticInfo, data: 2 }
+
+    benutzer_einstellungen:
+      - { path: 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced', name: Start_IrisRecommendations, data: 0 }
+      - { path: 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced', name: Start_AccountNotifications, data: 0 }
+      - { path: 'Software\Microsoft\Windows\CurrentVersion\Start\Companions\Microsoft.YourPhone_8wekyb3d8bbwe', name: IsEnabled, data: 0 }
+      - { path: 'Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement', name: ScoobeSystemSettingEnabled, data: 0 }
+      - { path: 'Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager', name: SubscribedContent-338389Enabled, data: 0 }
+
+    choco_pakete:
+      - firefox
+
+  tasks:
+    - name: Store-Apps für alle Benutzer und aus dem Image entfernen
+      tags: ausmisten
+      ansible.windows.win_powershell:
+        parameters:
+          Namen: "{{ appx_entfernen }}"
+        script: |
+          [CmdletBinding(SupportsShouldProcess)]
+          param([string[]]$Namen)
+          $Ansible.Changed = $false
+          foreach ($n in $Namen) {
+            $prov = Get-AppxProvisionedPackage -Online | Where-Object DisplayName -eq $n
+            $inst = Get-AppxPackage -AllUsers -Name $n
+            if (-not ($prov -or $inst)) { continue }
+            $Ansible.Changed = $true
+            "Entferne $n"
+            if ($Ansible.CheckMode) { continue }
+            if ($prov) { $prov | Remove-AppxProvisionedPackage -Online -AllUsers | Out-Null }
+            if ($inst) { $inst | Remove-AppxPackage -AllUsers }
+          }
+
+    - name: Software per Chocolatey installieren und aktuell halten
+      tags: software
+      chocolatey.chocolatey.win_chocolatey:
+        name: "{{ choco_pakete }}"
+        state: latest
+
+    - name: Richtlinien setzen
+      tags: einstellungen
+      ansible.windows.win_regedit:
+        path: "{{ item.path }}"
+        name: "{{ item.name }}"
+        data: "{{ item.data }}"
+        type: dword
+      loop: "{{ richtlinien }}"
+
+    - name: Benutzereinstellungen für alle Profile und neue Konten
+      tags: einstellungen
+      ansible.windows.win_powershell:
+        parameters:
+          Werte: "{{ benutzer_einstellungen }}"
+        script: |
+          [CmdletBinding(SupportsShouldProcess)]
+          param($Werte)
+          $Ansible.Changed = $false
+          $ziele = @(Get-CimInstance Win32_UserProfile |
+            Where-Object { -not $_.Special -and $_.SID -like 'S-1-5-21-*' } |
+            ForEach-Object { [pscustomobject]@{ Sid = $_.SID; Pfad = $_.LocalPath } })
+          # Vorlageprofil, aus dem Windows neue Konten erzeugt
+          $ziele += [pscustomobject]@{ Sid = $null; Pfad = "$env:SystemDrive\Users\Default" }
+          foreach ($z in $ziele) {
+            # Angemeldete Benutzer: Hive ist schon geladen; sonst NTUSER.DAT einhängen
+            $geladen = $z.Sid -and (Test-Path "Registry::HKEY_USERS\$($z.Sid)")
+            if ($geladen) {
+              $root = "Registry::HKEY_USERS\$($z.Sid)"
+            } else {
+              $root = 'Registry::HKEY_USERS\AnsibleTmp'
+              reg.exe load 'HKU\AnsibleTmp' "$($z.Pfad)\NTUSER.DAT" | Out-Null
+              if ($LASTEXITCODE -ne 0) { "Übersprungen: $($z.Pfad)"; continue }
+            }
+            try {
+              foreach ($w in $Werte) {
+                $key = "$root\$($w.path)"
+                $ist = (Get-ItemProperty -Path $key -Name $w.name -ErrorAction SilentlyContinue).($w.name)
+                if ($ist -ne $w.data) {
+                  $Ansible.Changed = $true
+                  "$($z.Pfad): $($w.name) = $($w.data)"
+                  if (-not $Ansible.CheckMode) {
+                    if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
+                    New-ItemProperty -Path $key -Name $w.name -Value $w.data -PropertyType DWord -Force | Out-Null
+                  }
+                }
+              }
+            }
+            finally {
+              if (-not $geladen) {
+                [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+                reg.exe unload 'HKU\AnsibleTmp' | Out-Null
+              }
+            }
+          }
+
+    - name: Sicherheits- und Defender-Updates installieren
+      tags: updates
+      ansible.windows.win_updates:
+        category_names:
+          - SecurityUpdates
+          - CriticalUpdates
+          - UpdateRollups
+          - DefinitionUpdates     # Defender-Signaturen und -Plattform
+        reboot: true
